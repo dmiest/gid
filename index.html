@@ -240,7 +240,7 @@ input[type="text"], input[type="password"], select {
     <ul id="logList"></ul>
     <button type="button" class="clear" id="clearLog">Очистить историю</button>
   </section>
-  <p class="tag" id="ver">версия 13 · 24.12.2026</p>
+  <p class="tag" id="ver">версия 14 · 24.12.2026</p>
 </div>
 
 <script>
@@ -546,10 +546,12 @@ input[type="text"], input[type="password"], select {
     full: "Подробно: 4–5 абзацев, около 250–350 слов. История, архитектура, люди, связанные с местом.",
     tales: "В духе живого гида-рассказчика: 3–4 абзаца, около 200–280 слов, с городскими легендами и курьёзами. Легенды явно помечай как легенды.",
   };
-  // Claude keeps to the lower end of a word range, so it gets a roomier brief
+  // Claude keeps to the lower end of a word range and drifts into describing the facade, so its brief is roomier and puts history first
+  const HISTORY_FIRST = " Главное — история, ей отдай не меньше двух третей текста: кто и зачем построил, кто здесь жил, работал и бывал, что здесь происходило, как менялось назначение места в разные эпохи, что пережили улица и район. Рассказывай событиями и людьми, по ходу времени. Архитектуре — не больше одного абзаца, и только детали, за которыми стоит история; не перечисляй элементы фасада. Если об истории самого дома знаешь мало, скажи это одной фразой и расскажи историю улицы, площади и района, а не описывай фасад подробнее.";
   const STYLE_CLAUDE = {
-    full: "Очень подробно: 6–8 абзацев, около 450–600 слов. История, архитектура, люди, связанные с местом, жизнь улицы и района. Больше конкретики и живых деталей, но только тех, в которых уверен.",
-    tales: "В духе живого гида-рассказчика: 5–6 абзацев, около 350–450 слов, с городскими легендами и курьёзами. Легенды явно помечай как легенды.",
+    short: STYLE.short + " Главное — история места и люди, об архитектуре не больше одной фразы.",
+    full: "Очень подробно: 6–8 абзацев, около 450–600 слов." + HISTORY_FIRST,
+    tales: "В духе живого гида-рассказчика: 5–6 абзацев, около 350–450 слов, с городскими легендами и курьёзами. Легенды явно помечай как легенды." + HISTORY_FIRST,
   };
   const styleFor = (prov) => (prov === "claude" && STYLE_CLAUDE[state.style]) || STYLE[state.style];
   function contextBlock(near) {
@@ -1203,7 +1205,7 @@ ${t.info ? "Данные с карты: " + t.info + "\n" : ""}${t.wiki ? "Ви�
 
   // ---------- Updates ----------
   // GitHub Pages lets phones cache the page for ~10 minutes; check for a newer build and offer a one-tap reload
-  const VERSION = 13;
+  const VERSION = 14;
   async function checkUpdate() {
     try {
       const html = await (await fetch("index.html?t=" + Date.now(), { cache: "no-store" })).text();
