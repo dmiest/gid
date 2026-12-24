@@ -240,7 +240,7 @@ input[type="text"], input[type="password"], select {
     <ul id="logList"></ul>
     <button type="button" class="clear" id="clearLog">Очистить историю</button>
   </section>
-  <p class="tag" id="ver">версия 12 · 24.12.2026</p>
+  <p class="tag" id="ver">версия 13 · 24.12.2026</p>
 </div>
 
 <script>
@@ -546,6 +546,12 @@ input[type="text"], input[type="password"], select {
     full: "Подробно: 4–5 абзацев, около 250–350 слов. История, архитектура, люди, связанные с местом.",
     tales: "В духе живого гида-рассказчика: 3–4 абзаца, около 200–280 слов, с городскими легендами и курьёзами. Легенды явно помечай как легенды.",
   };
+  // Claude keeps to the lower end of a word range, so it gets a roomier brief
+  const STYLE_CLAUDE = {
+    full: "Очень подробно: 6–8 абзацев, около 450–600 слов. История, архитектура, люди, связанные с местом, жизнь улицы и района. Больше конкретики и живых деталей, но только тех, в которых уверен.",
+    tales: "В духе живого гида-рассказчика: 5–6 абзацев, около 350–450 слов, с городскими легендами и курьёзами. Легенды явно помечай как легенды.",
+  };
+  const styleFor = (prov) => (prov === "claude" && STYLE_CLAUDE[state.style]) || STYLE[state.style];
   function contextBlock(near) {
     const lines = [];
     if (state.pos) lines.push(`Координаты пользователя: ${state.pos.lat}, ${state.pos.lon}${state.pos.acc ? ` (точность ±${state.pos.acc} м)` : ""}${state.pos.src === "exif" ? " — из метаданных фото" : " — GPS телефона в момент съёмки"}.`);
@@ -565,7 +571,7 @@ input[type="text"], input[type="password"], select {
     if (place.value.trim()) lines.push(`Уточнение от пользователя: ${place.value.trim()}.`);
     return lines.join("\n");
   }
-  function buildPrompt(near, again) {
+  function buildPrompt(near, again, prov) {
     const ru = state.lang === "ru";
     return `Ты опытный городской экскурсовод. На фото здание или городской объект, который пользователь видит прямо сейчас.
 
@@ -576,7 +582,7 @@ ${contextBlock(near)}
 - Если уверен в конкретном здании, назови его. Если нет, честно скажи об этом в заголовке («Вероятно…» или «Здание в стиле …») и расскажи о стиле, эпохе, районе и о том, что можно понять по фасаду.
 - Не выдумывай названия, даты, имена архитекторов и истории. Чего не знаешь — не утверждай.
 - Если здание рядовое и сведений о нём мало, назови адрес и известные данные (год, этажность), определи стиль и эпоху по фасаду и расскажи о времени, улице и районе, к которым оно относится.
-- ${STYLE[state.style]}
+- ${styleFor(prov)}
 - Последний абзац начни словами «${ru ? "Обрати внимание:" : "Look closer:"}» и укажи 1–2 детали, которые стоит рассмотреть вживую.
 - Язык ответа: ${ru ? "русский" : "английский (простой, уровня B1–B2)"}.${again ? "\n- Расскажи по-другому: другие факты, другой угол, чем в обычном ответе." : ""}
 
@@ -608,11 +614,44 @@ ${contextBlock(near)}
     if (res.status === 403) return `${PROVIDERS[prov]} отказал в доступе: ключ рабочий, но у аккаунта нет прав на этот запрос (оплата, ограничения организации или страны).` + why;
     if (res.status === 429) return prov === "gemini" ? "Дневной или минутный лимит бесплатного Gemini исчерпан. Подожди или переключись на Claude." : "Слишком много запросов. Подожди минуту.";
     if (res.status === 404) return `Модель не найдена. Проверь название модели ${PROVIDERS[prov]} в настройках.`;
+    if (res.status === 503 || res.status === 529) return `${PROVIDERS[prov]} сейчас перегружен. Повтори позже или выбери другую модель.`;
     return `${PROVIDERS[prov]} вернул ошибку ${res.status}${msg ? ": " + msg : ""}`;
   }
 
+  const fail = (msg, extra) => Object.assign(new Error(msg), extra);
+  const FIRST_MS = 180000, IDLE_MS = 30000, SLOW_MS = 30000, RETRY_MS = 2500;
+  // Keeps the screen on while a story is coming: iOS drops the connection when the phone locks
+  async function keepAwake() {
+    try { const l = await navigator.wakeLock?.request("screen"); return () => l?.release().catch(() => {}); } catch { return () => {}; }
+  }
+  // One automatic retry on overload; 30 s of silence mid-story ends the request, a slow start only triggers onSlow
+  async function callModel(prov, turns, onText, signal, onSlow) {
+    const awake = keepAwake();
+    try {
+      for (let attempt = 0; ; attempt++) {
+        const ctl = new AbortController(); let started = false, timedOut = false, timer;
+        const stop = () => ctl.abort();
+        if (signal?.aborted) throw new DOMException("aborted", "AbortError");
+        signal?.addEventListener("abort", stop);
+        const arm = (ms) => { clearTimeout(timer); timer = setTimeout(() => { timedOut = true; ctl.abort(); }, ms); };
+        arm(FIRST_MS);
+        const slow = setTimeout(() => { if (!started) onSlow?.(); }, SLOW_MS);
+        try {
+          return await callOnce(prov, turns, (t) => { started = true; clearTimeout(slow); arm(IDLE_MS); onText(t); }, ctl.signal);
+        } catch (e) {
+          if (signal?.aborted) throw new DOMException("aborted", "AbortError");
+          if (timedOut) throw fail(started ? `${PROVIDERS[prov]} замолчал на полуслове.` : `${PROVIDERS[prov]} не ответил за три минуты.`);
+          if (e?.overloaded && !started && attempt === 0) { await new Promise(r => setTimeout(r, RETRY_MS)); continue; }
+          if (e?.name === "TypeError" || /load failed|failed to fetch|network/i.test(e?.message || ""))
+            throw fail("Связь прервалась. Не сворачивай приложение, пока идёт рассказ.");
+          throw e;
+        } finally { clearTimeout(timer); clearTimeout(slow); signal?.removeEventListener("abort", stop); }
+      }
+    } finally { awake.then(release => release()); }
+  }
   // turns: [{role:"user"|"assistant", text, image?:b64}]
-  async function callModel(prov, turns, onText, signal) {
+  async function callOnce(prov, turns, onText, signal) {
+    let finish = "";
     let text = "";
     if (prov === "gemini") {
       const model = gModel.value.trim() || "gemini-3.8-flash";
@@ -622,11 +661,12 @@ ${contextBlock(near)}
         method: "POST", signal, headers: { "content-type": "application/json", "x-goog-api-key": gKey.value.trim() },
         body: JSON.stringify({ contents }),
       });
-      if (!res.ok) throw new Error(await httpError(res, prov));
+      if (!res.ok) throw fail(await httpError(res, prov), { overloaded: res.status === 503 || res.status === 529 });
       await readSSE(res, (j) => {
         const parts = j.candidates?.[0]?.content?.parts || [];
         const add = parts.filter(p => p.text && !p.thought).map(p => p.text).join("");
         if (add) { text += add; onText(text); }
+        if (j.candidates?.[0]?.finishReason) finish = j.candidates[0].finishReason;
         if (j.promptFeedback?.blockReason) throw new Error("Gemini отказался обрабатывать снимок.");
       }, signal);
     } else {
@@ -634,15 +674,17 @@ ${contextBlock(near)}
       const res = await fetch("https://api.anthropic.com/v1/messages", {
         method: "POST", signal,
         headers: { "content-type": "application/json", "x-api-key": cKey.value.trim(), "anthropic-version": "2023-06-01", "anthropic-dangerous-direct-browser-access": "true" },
-        body: JSON.stringify({ model: cModel.value, max_tokens: 2000, stream: true, messages: turns.map(t => ({ role: t.role, content: content(t) })) }),
+        body: JSON.stringify({ model: cModel.value, max_tokens: 4000, stream: true, messages: turns.map(t => ({ role: t.role, content: content(t) })) }),
       });
-      if (!res.ok) throw new Error(await httpError(res, prov));
+      if (!res.ok) throw fail(await httpError(res, prov), { overloaded: res.status === 503 || res.status === 529 });
       await readSSE(res, (j) => {
         if (j.type === "content_block_delta" && j.delta?.type === "text_delta") { text += j.delta.text; onText(text); }
+        if (j.type === "message_delta" && j.delta?.stop_reason) finish = j.delta.stop_reason;
         if (j.type === "error") throw new Error(j.error?.message || "Ошибка Claude");
       }, signal);
     }
     if (!text.trim()) throw new Error("Модель вернула пустой ответ. Попробуй ещё раз.");
+    if (!["STOP", "end_turn", "stop_sequence"].includes(finish)) throw fail("Рассказ оборвался, не дойдя до конца.");
     return text;
   }
 
@@ -675,7 +717,11 @@ ${contextBlock(near)}
       ${p.title ? `<h2>${inline(p.title)}</h2>` : ""}
       ${p.meta ? `<p class="meta">${esc(p.meta)}</p>` : ""}
       <div class="body">${opts.thinking && !p.body ? `<p class="thinking">${esc(opts.thinking)}</p>` : paras(p.body)}</div>
-      ${opts.error ? `<p class="err">${esc(opts.error)}</p>` : ""}
+      ${opts.note ? `<p class="hint">${esc(opts.note)}</p>` : ""}
+      ${opts.error || (item.partial && !opts.streaming) ? `<p class="err">${esc(opts.error || "Рассказ оборвался, не дойдя до конца.")}</p>` : ""}
+      ${item.prompt && !opts.streaming && (opts.error || item.partial) ? `<div class="tools">
+        <button type="button" class="btn primary" id="contBtn">${p.body ? "Продолжить" : "Повторить"}</button>
+        ${!p.body && hasKey(other) && item.image !== false ? `<button type="button" class="btn" id="otherBtn">Спросить ${PROVIDERS[other]}</button>` : ""}</div>` : ""}
       ${!item.sample && item.pos && !opts.streaming ? mapLinks(item) : ""}
       ${opts.streaming ? '<div class="tools"><button type="button" class="btn" id="stopBtn">Остановить</button></div>' : ""}
       ${!opts.streaming && !item.sample && p.body ? `
@@ -698,7 +744,8 @@ ${contextBlock(near)}
           <button type="submit" class="btn primary">Спросить</button>
         </form>` : ""}`;
     const b = (id, fn) => { const x = $(id); if (x) x.onclick = fn; };
-    b("stopBtn", () => state.ctl?.abort());
+    b("stopBtn", () => { if (state.ctl) { state.ctl.userStop = true; state.ctl.abort(); } });
+    b("contBtn", () => continueStory(item));
     b("speakBtn", () => speak(item));
     b("againBtn", () => describe({ again: true }));
     b("otherBtn", () => describe({ prov: other }));
@@ -722,6 +769,47 @@ ${contextBlock(near)}
   function retell() {
     if (state.current?.target) return describePlace(state.current.target);
     if (state.b64 && state.current && state.current.photoId === state.photoId) describe();
+  }
+
+  // Shared ending of a request that did not finish: keep what arrived and offer to go on
+  function endEarly(item, e, ctl, show) {
+    const stopped = e?.name === "AbortError";
+    if (stopped && !ctl.userStop) return;   // replaced by a newer request
+    if (item.text) { item.partial = true; saveToLog(item); }
+    show({ error: stopped ? "Остановлено." : (e?.message || "Что-то пошло не так.") });
+  }
+  const slowNote = (prov) => `${PROVIDERS[prov]} думает дольше обычного. Можно подождать или остановить.`;
+
+  // Finish a cut-off story: whole paragraphs stay, the broken last one is rewritten and the rest follows
+  async function continueStory(item) {
+    if (state.busy || !item.prompt) return;
+    if (!hasKey(item.prov)) { renderStory(item, { error: `Добавь ключ ${PROVIDERS[item.prov]} в настройках.` }); return; }
+    const old = item.text || "";
+    const cut = parse(old).body ? old.lastIndexOf("\n\n") : -1;
+    const base = cut > 0 ? old.slice(0, cut).trimEnd() : "";
+    const ctl = state.ctl = new AbortController();
+    const show = (o) => { if (state.current === item) renderStory(item, o); };
+    state.busy = true;
+    state.running = (async () => {
+      try {
+        show({ thinking: "Продолжаю…", note: base ? "Дописываю рассказ…" : "", streaming: true });
+        const image = item.photoId ? (item.photoId === state.photoId && state.b64) || await photos.get(item.photoId) : null;
+        const turns = [{ role: "user", text: item.prompt, ...(image ? { image } : {}) }];
+        if (base) turns.push({ role: "assistant", text: base }, { role: "user", text:
+          `Рассказ оборвался. Недописанный абзац начинался так: «${old.slice(cut).trim()}». Напиши этот абзац заново целиком и доведи рассказ до конца по исходным правилам. Не повторяй заголовок, строку уверенности и уже готовые абзацы, не пиши вступлений от себя.` });
+        const join = (t) => base ? base + "\n\n" + t.replace(/^\s*(#[^\n]*(\n+|$))?((Уверенность|Confidence)[^\n]*(\n+|$))?/i, "") : t;
+        // Until the new text catches up with the old one, a failure must not lose what was already there
+        item.text = join(await callModel(item.prov, turns, (t) => { item.text = join(t); show({ streaming: true }); }, ctl.signal,
+          () => show({ thinking: "Продолжаю…", note: slowNote(item.prov), streaming: true })));
+        delete item.partial; delete item.prompt;
+        if (item.photoId && item.photoId === state.photoId && item.key) state.variants.set(item.key, item);
+        show(); saveToLog(item);
+      } catch (e) {
+        if (item.text.length < old.length) item.text = old;
+        endEarly(item, e, ctl, show);
+      } finally { if (state.ctl === ctl) state.busy = false; }
+    })();
+    return state.running;
   }
 
   async function describe(opts = {}) {
@@ -748,14 +836,15 @@ ${contextBlock(near)}
         if (ctl.signal.aborted) throw new DOMException("aborted", "AbortError");
         item.near = near;
         show({ thinking: "Рассматриваю фасад…", streaming: true });
-        item.text = await callModel(prov, [{ role: "user", text: buildPrompt(near, opts.again), image: state.b64 }],
-          (t) => { item.text = t; show({ streaming: true }); }, ctl.signal);
+        item.prompt = buildPrompt(near, opts.again, prov); item.key = key;
+        item.text = await callModel(prov, [{ role: "user", text: item.prompt, image: state.b64 }],
+          (t) => { item.text = t; show({ streaming: true }); }, ctl.signal,
+          () => show({ thinking: "Рассматриваю фасад…", note: slowNote(prov), streaming: true }));
+        delete item.prompt;
         if (item.photoId === state.photoId) state.variants.set(key, item);
         show(); saveToLog(item);
       } catch (e) {
-        if (e?.name === "AbortError") return;
-        show({ error: e?.message === "Failed to fetch" ? "Нет связи с сервером. Проверь интернет." : (e?.message || "Что-то пошло не так.") });
-        if (item.text) saveToLog(item);
+        endEarly(item, e, ctl, show);
       } finally { if (state.ctl === ctl) state.busy = false; }
     })();
     return state.running;
@@ -775,10 +864,11 @@ ${contextBlock(near)}
     const turns = [{ role: "user", text: `Ты городской экскурсовод. По фото и месту ты рассказал пользователю об объекте. Контекст места:\n${item.pos ? `Координаты ${item.pos.lat}, ${item.pos.lon}.` : ""} ${item.near?.address || ""}\n\nТвой рассказ:\n${item.text}\n\nДальше отвечай на вопросы пользователя об этом месте: коротко, 1–2 абзаца, ${ru ? "по-русски" : "in English"}, без markdown-заголовков. Если не знаешь точно, так и скажи.\n\nПервый вопрос: ${item.qa[0].q}` }];
     item.qa.slice(1).forEach((x, i) => { turns.push({ role: "assistant", text: item.qa[i].a || "—" }); turns.push({ role: "user", text: x.q }); });
     try {
-      qa.a = await callModel(prov, turns, (t) => { ad.innerHTML = paras(t); }, undefined);
+      qa.a = await callModel(prov, turns, (t) => { qa.a = t; ad.innerHTML = paras(t); }, undefined);
       ad.innerHTML = paras(qa.a); saveToLog(item);
     } catch (e) {
-      ad.innerHTML = `<p class="err">${esc(e?.message || "Не получилось ответить.")}</p>`; item.qa.pop();
+      ad.innerHTML = paras(qa.a) + `<p class="err">${esc(e?.message || "Не получилось ответить.")}</p>`;
+      if (qa.a) saveToLog(item); else item.qa.pop();
     } finally { state.busy = false; }
   }
 
@@ -1085,7 +1175,7 @@ ${list.map(o => `${o.id}. ${o.name} [${o.kind}] ${o.dist} м${o.info ? "; " + o.
     const prompt = `Ты опытный городской экскурсовод. Пользователь собирается пойти к месту: «${t.name}» (${t.kind || "объект"}), координаты ${t.lat.toFixed(5)}, ${t.lon.toFixed(5)}, в ${t.dist} м от него.
 ${t.info ? "Данные с карты: " + t.info + "\n" : ""}${t.wiki ? "Википедия: " + t.wiki + "\n" : ""}
 Расскажи о нём как гид. Не выдумывай названия, даты и имена; чего не знаешь — не утверждай.
-- ${STYLE[state.style]}
+- ${styleFor(prov)}
 - Последний абзац начни словами «${ru ? "Обрати внимание:" : "Look closer:"}» и подскажи, что рассмотреть на месте.
 - Язык ответа: ${ru ? "русский" : "английский (простой, уровня B1–B2)"}.
 
@@ -1099,11 +1189,13 @@ ${t.info ? "Данные с карты: " + t.info + "\n" : ""}${t.wiki ? "Ви�
     state.running = (async () => {
       try {
         show({ thinking: "Вспоминаю историю места…", streaming: true });
-        item.text = await callModel(prov, [{ role: "user", text: prompt }], (x) => { item.text = x; show({ streaming: true }); }, ctl.signal);
+        item.prompt = prompt;
+        item.text = await callModel(prov, [{ role: "user", text: prompt }], (x) => { item.text = x; show({ streaming: true }); }, ctl.signal,
+          () => show({ thinking: "Вспоминаю историю места…", note: slowNote(prov), streaming: true }));
+        delete item.prompt;
         show(); saveToLog(item);
       } catch (e) {
-        if (e?.name === "AbortError") return;
-        show({ error: e?.message || "Что-то пошло не так." });
+        endEarly(item, e, ctl, show);
       } finally { if (state.ctl === ctl) state.busy = false; }
     })();
     return state.running;
@@ -1111,7 +1203,7 @@ ${t.info ? "Данные с карты: " + t.info + "\n" : ""}${t.wiki ? "Ви�
 
   // ---------- Updates ----------
   // GitHub Pages lets phones cache the page for ~10 minutes; check for a newer build and offer a one-tap reload
-  const VERSION = 12;
+  const VERSION = 13;
   async function checkUpdate() {
     try {
       const html = await (await fetch("index.html?t=" + Date.now(), { cache: "no-store" })).text();
