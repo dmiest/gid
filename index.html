@@ -240,7 +240,7 @@ input[type="text"], input[type="password"], select {
     <ul id="logList"></ul>
     <button type="button" class="clear" id="clearLog">Очистить историю</button>
   </section>
-  <p class="tag" id="ver">версия 11 · 19.10.2026</p>
+  <p class="tag" id="ver">версия 12 · 24.12.2026</p>
 </div>
 
 <script>
@@ -602,10 +602,12 @@ ${contextBlock(near)}
   }
   async function httpError(res, prov) {
     let msg = ""; try { const j = await res.json(); msg = j.error?.message || j.error?.type || ""; } catch {}
-    if (res.status === 401 || res.status === 403 || /API key/i.test(msg)) return `Ключ ${PROVIDERS[prov]} не подходит. Проверь его в настройках.`;
+    const why = msg ? ` Ответ ${PROVIDERS[prov]} (${res.status}): ${msg}` : ` Код ошибки: ${res.status}.`;
+    if (res.status === 400 && /credit|balance/i.test(msg)) return "На счёте Anthropic закончились средства. Пополни баланс в консоли Claude или переключись на Gemini." + why;
+    if (res.status === 401 || /invalid.*(api key|x-api-key)|API key not valid/i.test(msg)) return `Ключ ${PROVIDERS[prov]} не принят: он удалён, отключён или вставлен не целиком. Создай новый ключ и вставь его в настройках.` + why;
+    if (res.status === 403) return `${PROVIDERS[prov]} отказал в доступе: ключ рабочий, но у аккаунта нет прав на этот запрос (оплата, ограничения организации или страны).` + why;
     if (res.status === 429) return prov === "gemini" ? "Дневной или минутный лимит бесплатного Gemini исчерпан. Подожди или переключись на Claude." : "Слишком много запросов. Подожди минуту.";
     if (res.status === 404) return `Модель не найдена. Проверь название модели ${PROVIDERS[prov]} в настройках.`;
-    if (res.status === 400 && /credit|balance/i.test(msg)) return "На счёте Anthropic закончились средства.";
     return `${PROVIDERS[prov]} вернул ошибку ${res.status}${msg ? ": " + msg : ""}`;
   }
 
@@ -1109,7 +1111,7 @@ ${t.info ? "Данные с карты: " + t.info + "\n" : ""}${t.wiki ? "Ви�
 
   // ---------- Updates ----------
   // GitHub Pages lets phones cache the page for ~10 minutes; check for a newer build and offer a one-tap reload
-  const VERSION = 11;
+  const VERSION = 12;
   async function checkUpdate() {
     try {
       const html = await (await fetch("index.html?t=" + Date.now(), { cache: "no-store" })).text();
