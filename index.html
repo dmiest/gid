@@ -244,7 +244,7 @@ input[type="text"], input[type="password"], select {
     <ul id="logList"></ul>
     <button type="button" class="clear" id="clearLog">Очистить историю</button>
   </section>
-  <p class="tag" id="ver">версия 16 · 01.01.2027</p>
+  <p class="tag" id="ver">версия 17 · 01.01.2027</p>
 </div>
 
 <script>
@@ -350,7 +350,8 @@ input[type="text"], input[type="password"], select {
     const wiki = withTimeout(rev.then(() => wikiNear(pos, near.country)), 16000).then(w => { near.wiki = w; }).catch(() => { near.wiki = []; });
     const bld = withTimeout(buildingsNear(pos), 11000).then(b => { near.buildings = b; }).catch(() => { near.buildings = []; });
     const wd = withTimeout(wikidataNear(pos), 10000).then(w => { near.wikidata = w; }).catch(() => { near.wikidata = []; });
-    await Promise.all([rev, ovp, wiki, bld, wd]);
+    const reg = withTimeout(rev.then(() => REGISTERS[near.country]?.load(pos)), 14000).then(b => { near.registry = b || []; }).catch(() => { near.registry = []; });
+    await Promise.all([rev, ovp, wiki, bld, wd, reg]);
     if (state.pos === pos) state.near = near;
     return near;
   }
@@ -405,6 +406,33 @@ input[type="text"], input[type="password"], select {
       return { pts, dist: Math.round(Math.hypot(cx, cy)), bearing: Math.round((Math.atan2(cx, cy) * 180 / Math.PI + 360) % 360), info: info || "без данных в OSM" };
     }).sort((a, b) => a.dist - b.dist);
   }
+  // State building registers, by country. Czechia: RÚIAN (ČÚZK) gives the exact address, completion date and floors
+  const REGISTERS = { cz: { name: "RÚIAN, чешский государственный реестр зданий", load: ruianNear } };
+  // Old houses often carry the last day of a census period instead of a real date
+  const RUIAN_PERIODS = { 1919: "не позже 1919 года (точная дата в реестре не указана, дом может быть намного старше)", 1945: "период 1920–1945", 1960: "период 1946–1960", 1970: "период 1961–1970", 1980: "период 1971–1980", 1990: "период 1981–1990", 2000: "период 1991–2000" };
+  function ruianBuilt(ms) {
+    if (ms == null) return "";
+    const d = new Date(ms + 43200000), y = d.getUTCFullYear();   // midnight in Prague is the evening before in UTC
+    return d.getUTCMonth() === 11 && d.getUTCDate() >= 30 && RUIAN_PERIODS[y] ? RUIAN_PERIODS[y] : `${y}`;
+  }
+  async function ruianNear(pos) {
+    const ask = async (layer, fields, more = "") => {
+      const r = await fetch(`https://ags.cuzk.cz/arcgis/rest/services/RUIAN/Vyhledavaci_sluzba_nad_daty_RUIAN/MapServer/${layer}/query?geometry=${pos.lon},${pos.lat}&geometryType=esriGeometryPoint&inSR=4326&outSR=4326&distance=100&units=esriSRUnit_Meter&outFields=${fields}${more}&f=json`);
+      return (await r.json()).features || [];
+    };
+    const [blds, addrs] = await Promise.all([ask(3, "kod,dokonceni,pocetpodlazi"), ask(1, "stavebniobjekt,adresa", "&returnGeometry=false").catch(() => [])]);
+    const by = new Map();
+    addrs.forEach(({ attributes: a }) => by.set(a.stavebniobjekt, [...(by.get(a.stavebniobjekt) || []), a.adresa]));
+    const kx = Math.cos(pos.lat * Math.PI / 180) * 111320, ky = 110540;
+    return blds.filter(b => b.geometry?.rings?.[0]?.length > 3).map(({ attributes: a, geometry }) => {
+      const pts = geometry.rings[0].map(([lon, lat]) => [(lon - pos.lon) * kx, (lat - pos.lat) * ky]);
+      const cx = pts.reduce((x, p) => x + p[0], 0) / pts.length, cy = pts.reduce((x, p) => x + p[1], 0) / pts.length;
+      const built = ruianBuilt(a.dokonceni), addr = (by.get(a.kod) || []).slice(0, 3).join(" / ");
+      const info = [addr && `адрес: ${addr}`, built && `построен: ${built}`, a.pocetpodlazi && `этажей: ${a.pocetpodlazi}`].filter(Boolean).join("; ");
+      return { pts, addr, info, dist: Math.round(Math.hypot(cx, cy)), bearing: Math.round((Math.atan2(cx, cy) * 180 / Math.PI + 360) % 360) };
+    }).filter(b => b.addr).sort((a, b) => a.dist - b.dist);
+  }
+
   // First building wall the camera ray hits; nothing beyond 150 m
   function buildingAhead(blds, heading) {
     if (!blds?.length || heading == null) return null;
@@ -570,8 +598,11 @@ input[type="text"], input[type="password"], select {
     full: "Очень подробно: 6–8 абзацев, около 450–600 слов." + HISTORY_FIRST + CURIOS,
     tales: "В духе живого гида-рассказчика: 5–6 абзацев, около 350–450 слов, с городскими легендами и курьёзами. Легенды явно помечай как легенды." + HISTORY_FIRST + CURIOS,
   };
+  const CATALOGS = { cz: "Památkový katalog (pamatkovykatalog.cz), prazdnedomy.cz", sk: "pamiatky.sk", pl: "zabytek.pl", at: "Denkmalliste, Bundesdenkmalamt", de: "Denkmalliste земли или города",
+    fr: "база Mérimée (pop.culture.gouv.fr)", gb: "historicengland.org.uk, britishlistedbuildings.co.uk", nl: "monumentenregister.cultureelerfgoed.nl", it: "catalogo.beniculturali.it", hu: "muemlekem.hu", il: "המועצה לשימור אתרי מורשת (shimur.org)" };
   const searchRule = (prov) => searchOn(prov) ? `
-- Перед рассказом поищи в интернете, до 4 запросов: сначала по точному адресу или названию здания на языке страны, затем его историю, владельцев, жильцов, события и легенды. Предпочитай местную Википедию, каталоги памятников, городские и краеведческие сайты. Бери только сведения об этом самом здании; если о нём ничего нет, ищи об улице и районе. Если источники расходятся, скажи об этом.
+- Перед рассказом поищи в интернете, до 4 запросов: сначала по точному адресу или названию здания на языке страны, затем его историю, владельцев, жильцов, события и легенды. Предпочитай местную Википедию, каталоги памятников, городские и краеведческие сайты. Бери только сведения об этом самом здании; если о нём ничего нет, ищи об улице и районе. Если источники расходятся, скажи об этом.${CATALOGS[state.near?.country] ? `
+- Одним из запросов проверь здание в реестре памятников: ${CATALOGS[state.near.country]}.` : ""}
 - Не пиши о ходе поиска. Ответ начни сразу со строки с «# ».` : "";
   const styleFor = (prov) => (prov === "claude" && STYLE_CLAUDE[state.style]) || STYLE[state.style];
   function contextBlock(near) {
@@ -584,6 +615,10 @@ input[type="text"], input[type="password"], select {
     const ahead = buildingAhead(near?.buildings, state.heading);
     if (state.heading != null) lines.push(`Камера направлена на ${dirName(state.heading)} (${state.heading}°, по компасу телефона; погрешность 10–20°).`);
     if (ahead) lines.push(`Здание в направлении камеры по контурам OpenStreetMap, ${ahead.dist} м: ${ahead.info}. Скорее всего, на фото именно оно; сверь с фото (этажность, форма) и, если совпадает, рассказывай об этом адресе.`);
+    const regAhead = buildingAhead(near?.registry, state.heading);
+    if (regAhead) lines.push(`В направлении камеры по государственному реестру, ${regAhead.dist} м: ${regAhead.info}.`);
+    if (near?.registry?.length) lines.push(`Здания рядом по данным «${REGISTERS[near.country]?.name || "государственный реестр"}» (расстояние до центра здания, направление; адреса и этажность надёжны, сверь их с фото и вывесками):\n` +
+      near.registry.slice(0, 12).map(b => `- ${b.dist} м, ${dirName(b.bearing)}: ${b.info}`).join("\n"));
     if (near?.buildings?.length) lines.push("Ближайшие здания по OpenStreetMap (расстояние, направление от пользователя, данные):\n" +
       near.buildings.slice(0, 8).map(b => `- ${b.dist} м, ${dirName(b.bearing)}: ${b.info}`).join("\n"));
     if (near?.wikidata?.length) lines.push("Объекты Wikidata рядом (проверенные данные: годы, архитекторы, статус памятника):\n" +
@@ -795,6 +830,8 @@ ${contextBlock(near)}
         <p class="hint" id="shareHint" hidden></p>
         ${item.sources?.length ? `<details class="wiki"><summary>Источники из интернета · ${item.sources.length}</summary><ul>${item.sources.map(w =>
           `<li><a href="${esc(w.url)}" target="_blank" rel="noopener">${esc(w.title)}</a></li>`).join("")}</ul></details>` : ""}
+        ${item.near?.registry?.length ? `<details class="wiki"><summary>Реестр зданий: что рядом · ${Math.min(8, item.near.registry.length)}</summary><ul>${item.near.registry.slice(0, 8).map(b =>
+          `<li>${esc(b.addr)} <span class="tag">${b.dist} м</span><br><span class="tag">${esc(b.info.replace(/^адрес: [^;]*(; )?/, ""))}</span></li>`).join("")}</ul></details>` : ""}
         ${item.near?.wiki?.length ? `<details class="wiki"><summary>Рядом в Википедии · ${item.near.wiki.length}</summary><ul>${item.near.wiki.map(w =>
           `<li><a href="${esc(w.url)}" target="_blank" rel="noopener">${esc(w.title)}</a> <span class="tag">${esc(w.lang)} · ${w.dist} м</span></li>`).join("")}</ul></details>` : ""}
         <div class="qa" id="qa">${(item.qa || []).map(x => `<div class="q">${esc(x.q)}</div><div class="a">${paras(x.a)}</div>`).join("")}</div>
@@ -952,7 +989,7 @@ ${contextBlock(near)}
     if (!item.text) return;
     let log = getLog().filter(x => x.date !== item.date);
     const { near, _share, ...rest } = item;
-    log.unshift({ ...rest, near: near ? { ...near, wiki: (near.wiki || []).map(w => ({ ...w, extract: (w.extract || "").slice(0, 700) })), buildings: (near.buildings || []).slice(0, 8).map(({ pts, ...b }) => b) } : null });
+    log.unshift({ ...rest, near: near ? { ...near, wiki: (near.wiki || []).map(w => ({ ...w, extract: (w.extract || "").slice(0, 700) })), buildings: (near.buildings || []).slice(0, 8).map(({ pts, ...b }) => b), registry: (near.registry || []).slice(0, 8).map(({ pts, ...b }) => b) } : null });
     log.slice(60).forEach(x => photos.del(x.photoId || x.date));
     log = log.slice(0, 60);
     while (log.length && !store.set("kg.log", log)) log.pop();
@@ -1265,7 +1302,7 @@ ${t.info ? "Данные с карты: " + t.info + "\n" : ""}${t.wiki ? "Ви�
 
   // ---------- Updates ----------
   // GitHub Pages lets phones cache the page for ~10 minutes; check for a newer build and offer a one-tap reload
-  const VERSION = 16;
+  const VERSION = 17;
   async function checkUpdate() {
     try {
       const html = await (await fetch("index.html?t=" + Date.now(), { cache: "no-store" })).text();
