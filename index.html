@@ -244,7 +244,7 @@ input[type="text"], input[type="password"], select {
     <ul id="logList"></ul>
     <button type="button" class="clear" id="clearLog">Очистить историю</button>
   </section>
-  <p class="tag" id="ver">версия 17 · 01.01.2027</p>
+  <p class="tag" id="ver">версия 18 · 01.01.2027</p>
 </div>
 
 <script>
@@ -261,7 +261,10 @@ input[type="text"], input[type="password"], select {
     style: store.get("kg.style", "full"),
     lang: store.get("kg.lang", "ru"),
     blob: null, b64: null, thumb: null,
-    pos: null,           // {lat, lon, acc, src: "gps"|"exif", t}
+    here: null,          // where the phone is now; never stands in for a gallery photo
+    posGen: 0,           // bumped when a photo takes over the location line
+    noGeo: false,        // the open gallery photo came without coordinates
+    pos: null,           // where the open photo was taken: {lat, lon, acc, src: "gps"|"exif", t}
     near: null,          // {address, objects:[...]} from OpenStreetMap
     current: null, ctl: null, busy: false, running: null,
     photoId: null, variants: new Map(),   // finished stories for the current photo, keyed by model|style|lang
@@ -307,30 +310,44 @@ input[type="text"], input[type="password"], select {
   function showPos(msg, isErr) { const el = $("gpsInfo"); el.textContent = msg; el.classList.toggle("err", !!isErr); }
   function locate() {
     return new Promise((resolve0) => {
-      let done = false;
+      let done = false; const gen = state.posGen;
+      const say = (...a) => { if (gen === state.posGen) showPos(...a); };   // a late answer must not overwrite a photo's own place
       const resolve = (v) => { if (!done) { done = true; resolve0(v); } };
-      if (!navigator.geolocation) { showPos("Браузер не даёт доступ к геопозиции.", true); return resolve(null); }
-      showPos("Определяю геопозицию…");
+      if (!navigator.geolocation) { say("Браузер не даёт доступ к геопозиции.", true); return resolve(null); }
+      say("Определяю геопозицию…");
       // The OS permission prompt does not count toward the geolocation timeout, so cap the whole wait ourselves
-      setTimeout(() => { if (!done) { showPos("Геопозиция не ответила. Нажми GPS ещё раз или уточни место текстом.", true); resolve(null); } }, 20000);
+      setTimeout(() => { if (!done) { say("Геопозиция не ответила. Нажми GPS ещё раз или уточни место текстом.", true); resolve(null); } }, 20000);
       navigator.geolocation.getCurrentPosition((p) => {
-        state.pos = { lat: +p.coords.latitude.toFixed(6), lon: +p.coords.longitude.toFixed(6), acc: Math.round(p.coords.accuracy), src: "gps", t: Date.now() };
-        showPos(`${state.pos.lat.toFixed(5)}, ${state.pos.lon.toFixed(5)} · ±${state.pos.acc} м`);
-        state.near = null; lookupNear();
-        resolve(state.pos);
+        const h = state.here = { lat: +p.coords.latitude.toFixed(6), lon: +p.coords.longitude.toFixed(6), acc: Math.round(p.coords.accuracy), src: "gps", t: Date.now() };
+        say(`Ты сейчас: ${h.lat.toFixed(5)}, ${h.lon.toFixed(5)} · ±${h.acc} м`);
+        lookupNear(h);
+        resolve(h);
       }, (e) => {
-        showPos(e.code === 1 ? "Доступ к геопозиции запрещён. Разреши его для этого сайта в настройках браузера." : "Не удалось определить геопозицию. Можно уточнить место текстом.", true);
+        say(e.code === 1 ? "Доступ к геопозиции запрещён. Разреши его для этого сайта в настройках браузера." : "Не удалось определить геопозицию. Можно уточнить место текстом.", true);
         resolve(null);
       }, { enableHighAccuracy: true, timeout: 12000, maximumAge: 20000 });
     });
   }
   // The GPS button also switches the compass on: iPhone asks for motion access only from a deliberate tap
-  $("gpsBtn").onclick = async () => { await startCompass(); locate(); };
+  $("gpsBtn").onclick = async () => {
+    await startCompass();
+    const pid = state.photoId, h = await locate();
+    // Only on this explicit tap may a gallery photo without a geotag take the phone's location
+    if (h && state.noGeo && state.photoId === pid) { state.noGeo = false; state.pos = h; state.near = null; state.variants = new Map(); retell(); }
+  };
 
   // Nearby context from OpenStreetMap: street address + named buildings/landmarks within ~80 m
   async function withTimeout(p, ms) { return Promise.race([p, new Promise((_, r) => setTimeout(() => r(new Error("timeout")), ms))]); }
-  async function lookupNear() {
-    const pos = state.pos; if (!pos) return null;
+  const nearCache = new WeakMap();
+  async function lookupNear(pos) {
+    if (!pos) return null;
+    if (!nearCache.has(pos)) nearCache.set(pos, fetchNear(pos));
+    const near = await nearCache.get(pos);
+    if (!near.address) nearCache.delete(pos);   // probably offline: ask again next time
+    if (state.pos === pos) state.near = near;
+    return near;
+  }
+  async function fetchNear(pos) {
     const near = { address: "", objects: [] };
     const lang = state.lang === "ru" ? "ru,en" : "en";
     const rev = withTimeout(fetch(`https://nominatim.openstreetmap.org/reverse?format=jsonv2&zoom=18&lat=${pos.lat}&lon=${pos.lon}&accept-language=${lang}`).then(r => r.json()), 6000)
@@ -352,7 +369,6 @@ input[type="text"], input[type="password"], select {
     const wd = withTimeout(wikidataNear(pos), 10000).then(w => { near.wikidata = w; }).catch(() => { near.wikidata = []; });
     const reg = withTimeout(rev.then(() => REGISTERS[near.country]?.load(pos)), 14000).then(b => { near.registry = b || []; }).catch(() => { near.registry = []; });
     await Promise.all([rev, ovp, wiki, bld, wd, reg]);
-    if (state.pos === pos) state.near = near;
     return near;
   }
   // ---------- Compass ----------
@@ -505,34 +521,32 @@ input[type="text"], input[type="password"], select {
   }
 
   // ---------- EXIF GPS (for gallery photos) ----------
+  function tiffGps(v, t) {
+    const le = v.getUint16(t) === 0x4949, u16 = (o) => v.getUint16(t + o, le), u32 = (o) => v.getUint32(t + o, le);
+    const ifd0 = u32(4), n = u16(ifd0); let gpsOff = 0;
+    for (let i = 0; i < n; i++) { const e = ifd0 + 2 + i * 12; if (u16(e) === 0x8825) gpsOff = u32(e + 8); }
+    if (!gpsOff) return null;
+    const g = {}, gn = u16(gpsOff), ratio = (p) => u32(p) / (u32(p + 4) || 1);
+    for (let i = 0; i < gn; i++) {
+      const e = gpsOff + 2 + i * 12, tag = u16(e);
+      if (tag === 1 || tag === 3) g[tag] = String.fromCharCode(v.getUint8(t + e + 8));
+      if (tag === 2 || tag === 4) { const p = u32(e + 8); g[tag] = ratio(p) + ratio(p + 8) / 60 + ratio(p + 16) / 3600; }
+      if (tag === 17) g[17] = ratio(u32(e + 8));
+    }
+    if (g[2] == null || g[4] == null) return null;
+    const lat = g[2] * (g[1] === "S" ? -1 : 1), lon = g[4] * (g[3] === "W" ? -1 : 1);
+    return (lat || lon) && Math.abs(lat) <= 90 && Math.abs(lon) <= 180
+      ? { lat: +lat.toFixed(6), lon: +lon.toFixed(6), heading: g[17] != null ? Math.round(g[17]) % 360 : null } : null;
+  }
+  // Finds the "Exif" block wherever the container keeps it: near the start in JPEG, anywhere in HEIC
   function readGps(buf) {
-    try {
-      const v = new DataView(buf);
-      if (v.getUint16(0) !== 0xFFD8) return null;
-      let off = 2;
-      while (off + 4 < v.byteLength) {
-        const marker = v.getUint16(off), size = v.getUint16(off + 2);
-        if (marker === 0xFFE1 && v.getUint32(off + 4) === 0x45786966) {
-          const t = off + 10, le = v.getUint16(t) === 0x4949;
-          const u16 = (o) => v.getUint16(t + o, le), u32 = (o) => v.getUint32(t + o, le);
-          const ifd0 = u32(4), n = u16(ifd0); let gpsOff = 0;
-          for (let i = 0; i < n; i++) { const e = ifd0 + 2 + i * 12; if (u16(e) === 0x8825) gpsOff = u32(e + 8); }
-          if (!gpsOff) return null;
-          const g = {}, gn = u16(gpsOff);
-          for (let i = 0; i < gn; i++) {
-            const e = gpsOff + 2 + i * 12, tag = u16(e);
-            if (tag === 1 || tag === 3) g[tag] = String.fromCharCode(v.getUint8(t + e + 8));
-            if (tag === 2 || tag === 4) { const p = u32(e + 8), r = (k) => u32(p + k * 8) / (u32(p + k * 8 + 4) || 1); g[tag] = r(0) + r(1) / 60 + r(2) / 3600; }
-            if (tag === 17) { const p = u32(e + 8); g[17] = u32(p) / (u32(p + 4) || 1); }
-          }
-          if (g[2] == null || g[4] == null) return null;
-          const lat = g[2] * (g[1] === "S" ? -1 : 1), lon = g[4] * (g[3] === "W" ? -1 : 1);
-          return (lat || lon) ? { lat: +lat.toFixed(6), lon: +lon.toFixed(6), heading: g[17] != null ? Math.round(g[17]) % 360 : null } : null;
-        }
-        if ((marker & 0xFF00) !== 0xFF00) break;
-        off += 2 + size;
-      }
-    } catch {}
+    const b = new Uint8Array(buf), v = new DataView(buf);
+    for (let i = b.indexOf(0x45); i >= 0 && i + 14 < b.length; i = b.indexOf(0x45, i + 1)) {
+      if (b[i + 1] !== 0x78 || b[i + 2] !== 0x69 || b[i + 3] !== 0x66 || b[i + 4] || b[i + 5]) continue;
+      const m = v.getUint32(i + 6);
+      if (m !== 0x49492A00 && m !== 0x4D4D002A) continue;
+      try { const r = tiffGps(v, i + 6); if (r) return r; } catch {}
+    }
     return null;
   }
 
@@ -555,24 +569,32 @@ input[type="text"], input[type="password"], select {
     e.target.value = "";
     if (!file) return;
     try {
-      const exif = readGps(await file.slice(0, 256 * 1024).arrayBuffer());
+      const exif = fromCamera ? null : readGps(await file.arrayBuffer());
       const img = await loadImage(file);
       const big = scaled(img, 1568);
       const dataUrl = big.toDataURL("image/jpeg", 0.85);
       state.b64 = dataUrl.split(",")[1];
       state.thumb = scaled(img, 160).toDataURL("image/jpeg", 0.6);
-      state.photoId = Date.now(); state.variants = new Map();
+      const pid = state.photoId = Date.now(); state.variants = new Map();
+      state.pos = null; state.near = null; state.heading = null; state.noGeo = false;
       photos.put(state.photoId, state.b64);
       $("preview").src = dataUrl; $("preview").hidden = false; $("finderEmpty").hidden = true; $("finder").classList.add("has-img");
 
-      if (exif && !fromCamera) {
-        state.pos = { lat: exif.lat, lon: exif.lon, acc: null, src: "exif", t: Date.now() };
-        state.heading = exif.heading;
-        showPos(`${exif.lat.toFixed(5)}, ${exif.lon.toFixed(5)} · из снимка`);
-        state.near = null;
+      if (fromCamera) {
+        state.heading = compass.atTap;
+        const h = state.here && Date.now() - state.here.t <= 60000 ? state.here : await locate();
+        if (state.photoId !== pid) return;
+        state.pos = h;
       } else {
-        state.heading = fromCamera ? compass.atTap : (exif?.heading ?? null);
-        if (!state.pos || state.pos.src !== "gps" || Date.now() - state.pos.t > 60000) await locate();
+        state.posGen++;
+        if (exif) {
+          state.pos = { lat: exif.lat, lon: exif.lon, acc: null, src: "exif", t: Date.now() };
+          state.heading = exif.heading;
+          showPos(`Место съёмки: ${exif.lat.toFixed(5)}, ${exif.lon.toFixed(5)} · из снимка`);
+        } else {
+          state.noGeo = true;
+          showPos("В снимке нет геометки, твоё текущее место не использую. При выборе фото нажми «Параметры» и включи «Геопозиция». Или напиши место в поле выше. Если ты сейчас там же, нажми GPS.", true);
+        }
       }
       if (state.heading != null) $("gpsInfo").textContent += ` · камера на ${dirName(state.heading)} (${state.heading}°)`;
       else if (fromCamera && needsAsk && !compass.on) $("gpsInfo").textContent += " · компас выключен: нажми GPS перед снимком";
@@ -608,7 +630,7 @@ input[type="text"], input[type="password"], select {
   function contextBlock(near) {
     const lines = [];
     if (state.pos) lines.push(`Координаты пользователя: ${state.pos.lat}, ${state.pos.lon}${state.pos.acc ? ` (точность ±${state.pos.acc} м)` : ""}${state.pos.src === "exif" ? " — из метаданных фото" : " — GPS телефона в момент съёмки"}.`);
-    else lines.push("Координат нет.");
+    else lines.push("Координат нет, место съёмки неизвестно. Определяй его только по самому фото: вывески, язык, номера домов, характерные здания. Не называй точный адрес, если он не читается на снимке.");
     if (near?.address) lines.push(`Адрес по OpenStreetMap: ${near.address}.`);
     if (near?.objects?.length) lines.push("Названные объекты рядом по OpenStreetMap (расстояние от пользователя):\n" +
       near.objects.map(o => `- ${o.name}${o.kind ? ` [${o.kind}]` : ""}${o.dist != null ? `, ${o.dist} м` : ""}${o.extra ? ` (${o.extra})` : ""}`).join("\n"));
@@ -929,7 +951,7 @@ ${contextBlock(near)}
     state.running = (async () => {
       try {
         show({ thinking: "Смотрю, что рядом на карте…", streaming: true });
-        const near = state.pos ? (state.near || await lookupNear()) : null;
+        const near = state.pos ? (state.near || await lookupNear(state.pos)) : null;
         if (ctl.signal.aborted) throw new DOMException("aborted", "AbortError");
         item.near = near;
         show({ thinking: "Рассматриваю фасад…", streaming: true });
@@ -1046,7 +1068,7 @@ ${contextBlock(near)}
     const b64 = await photos.get(pid);
     const item = { ...x, photoId: pid, qa: x.qa || [], image: !!b64 };
     if (b64) {
-      state.b64 = b64; state.photoId = pid; state.thumb = x.thumb; state.pos = x.pos || null; state.near = x.near || null; state.heading = x.heading ?? null;
+      state.noGeo = false; state.b64 = b64; state.photoId = pid; state.thumb = x.thumb; state.pos = x.pos || null; state.near = x.near || null; state.heading = x.heading ?? null;
       state.variants = new Map([[`${x.prov}|${x.style || state.style}|${x.lang || state.lang}|${x.place || ""}|${x.search ? "web" : ""}`, item]]);
       $("preview").src = "data:image/jpeg;base64," + b64; $("preview").hidden = false;
       $("finderEmpty").hidden = true; $("finder").classList.add("has-img");
@@ -1248,8 +1270,8 @@ ${list.map(o => `${o.id}. ${o.name} [${o.kind}] ${o.dist} м${o.info ? "; " + o.
     if (sightsBusy) return; sightsBusy = true;
     try {
       renderSights([], { msg: "Определяю, где ты…" });
-      const fresh = state.pos?.src === "gps" && Date.now() - state.pos.t < 120000;
-      const pos = fresh ? state.pos : await locate();
+      const fresh = state.here && Date.now() - state.here.t < 120000;
+      const pos = fresh ? state.here : await locate();
       if (!pos) { renderSights([], { msg: "Нужна геопозиция. Разреши доступ к ней для этого сайта.", err: true }); return; }
       renderSights([], { msg: "Ищу интересные места в радиусе километра…" });
       const list = await sightsRaw(pos);
@@ -1302,7 +1324,7 @@ ${t.info ? "Данные с карты: " + t.info + "\n" : ""}${t.wiki ? "Ви�
 
   // ---------- Updates ----------
   // GitHub Pages lets phones cache the page for ~10 minutes; check for a newer build and offer a one-tap reload
-  const VERSION = 17;
+  const VERSION = 18;
   async function checkUpdate() {
     try {
       const html = await (await fetch("index.html?t=" + Date.now(), { cache: "no-store" })).text();
