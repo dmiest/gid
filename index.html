@@ -109,6 +109,8 @@ input[type="text"], input[type="password"], select {
 .story .tools { display: flex; gap: 8px; flex-wrap: wrap; border-top: 1px solid var(--line); padding-top: 12px; }
 .story .tools .btn { padding: 9px 12px; font-size: 14px; font-weight: 500; }
 .err { color: var(--danger); font-size: 14px; margin: 0; }
+.check { display: flex; gap: 10px; align-items: center; font-size: 15px; padding: 6px 0; cursor: pointer; }
+.check input { width: 20px; height: 20px; accent-color: var(--accent); flex: none; }
 .story .tools.share { border-top: 0; padding-top: 0; }
 .maplinks { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; font-size: 13px; }
 .maplinks .lbl { color: var(--muted); }
@@ -180,6 +182,8 @@ input[type="text"], input[type="password"], select {
           <option value="claude-opus-5-5">Opus 5.5 — максимум качества</option>
         </select>
       </div>
+      <label class="check"><input type="checkbox" id="cSearch"> Искать в интернете перед рассказом</label>
+      <p class="note">До 4 поисков на рассказ и до 2 на вопрос. Поиск стоит 1 цент, плюс токены за найденный текст. Рассказ начнётся позже.</p>
       <p class="note">Ключ: <a href="https://console.anthropic.com/settings/keys" target="_blank" rel="noopener">console.anthropic.com</a>. Оплата за запросы, без подписки.</p>
     </div>
     <p class="note">Ключи хранятся только в этом браузере на этом устройстве и уходят напрямую в Google или Anthropic.</p>
@@ -240,7 +244,7 @@ input[type="text"], input[type="password"], select {
     <ul id="logList"></ul>
     <button type="button" class="clear" id="clearLog">Очистить историю</button>
   </section>
-  <p class="tag" id="ver">версия 15 · 25.12.2026</p>
+  <p class="tag" id="ver">версия 16 · 01.01.2027</p>
 </div>
 
 <script>
@@ -269,6 +273,9 @@ input[type="text"], input[type="password"], select {
   cKey.value = store.get("kg.cKey", ""); cModel.value = store.get("kg.cModel", "claude-sonnet-5-5");
   [[gKey, "kg.gKey"], [gModel, "kg.gModel"], [cKey, "kg.cKey"], [cModel, "kg.cModel"]].forEach(([el, k]) =>
     el.addEventListener("change", () => { store.set(k, el.value.trim()); syncProv(); }));
+  const cSearch = $("cSearch"); cSearch.checked = store.get("kg.cSearch", false);
+  cSearch.onchange = () => store.set("kg.cSearch", cSearch.checked);
+  const searchOn = (prov) => prov === "claude" && cSearch.checked;
   const hasKey = (p) => (p === "gemini" ? gKey : cKey).value.trim().length > 10;
 
   function syncProv() {
@@ -327,7 +334,7 @@ input[type="text"], input[type="password"], select {
     const near = { address: "", objects: [] };
     const lang = state.lang === "ru" ? "ru,en" : "en";
     const rev = withTimeout(fetch(`https://nominatim.openstreetmap.org/reverse?format=jsonv2&zoom=18&lat=${pos.lat}&lon=${pos.lon}&accept-language=${lang}`).then(r => r.json()), 6000)
-      .then(j => { near.address = j.display_name || ""; }).catch(() => {});
+      .then(j => { near.address = j.display_name || ""; near.country = j.address?.country_code || ""; }).catch(() => {});
     const q = `[out:json][timeout:8];(nwr(around:90,${pos.lat},${pos.lon})[name][~"^(historic|tourism|building|amenity|heritage|architect)$"~"."];);out tags center 30;`;
     const ovp = withTimeout(fetch("https://overpass-api.de/api/interpreter", { method: "POST", body: "data=" + encodeURIComponent(q) }).then(r => r.json()), 9000)
       .then(j => {
@@ -340,7 +347,7 @@ input[type="text"], input[type="password"], select {
           return { name: t.name, kind, dist, extra };
         }).filter(o => o.name).sort((a, b) => (a.dist ?? 999) - (b.dist ?? 999)).slice(0, 15);
       }).catch(() => {});
-    const wiki = withTimeout(wikiNear(pos), 9000).then(w => { near.wiki = w; }).catch(() => { near.wiki = []; });
+    const wiki = withTimeout(rev.then(() => wikiNear(pos, near.country)), 16000).then(w => { near.wiki = w; }).catch(() => { near.wiki = []; });
     const bld = withTimeout(buildingsNear(pos), 11000).then(b => { near.buildings = b; }).catch(() => { near.buildings = []; });
     const wd = withTimeout(wikidataNear(pos), 10000).then(w => { near.wikidata = w; }).catch(() => { near.wikidata = []; });
     await Promise.all([rev, ovp, wiki, bld, wd]);
@@ -421,7 +428,7 @@ input[type="text"], input[type="password"], select {
     const q = `SELECT ?item ?itemLabel ?itemDescription ?dist ?inception ?architectLabel ?styleLabel ?heritageLabel WHERE {
       SERVICE wikibase:around { ?item wdt:P625 ?loc. bd:serviceParam wikibase:center "Point(${pos.lon} ${pos.lat})"^^geo:wktLiteral; wikibase:radius "0.2"; wikibase:distance ?dist. }
       OPTIONAL { ?item wdt:P571 ?inception } OPTIONAL { ?item wdt:P84 ?architect } OPTIONAL { ?item wdt:P149 ?style } OPTIONAL { ?item wdt:P1435 ?heritage }
-      SERVICE wikibase:label { bd:serviceParam wikibase:language "ru,en,he". }
+      SERVICE wikibase:label { bd:serviceParam wikibase:language "ru,en,mul,cs,sk,de,pl,fr,it,es,pt,nl,hu,uk,he,ka,hy,el,tr,ro,bg,sr,hr,sl,lt,lv,et,fi,sv,da,nb". }
     } ORDER BY ?dist LIMIT 40`;
     const j = await (await fetch("https://query.wikidata.org/sparql?format=json&query=" + encodeURIComponent(q), { headers: { Accept: "application/sparql-results+json" } })).json();
     const by = new Map();
@@ -437,10 +444,13 @@ input[type="text"], input[type="password"], select {
       info: [o.desc, o.year && `год: ${o.year}`, o.architects.size && `архитектор: ${[...o.architects].join(", ")}`, o.styles.size && `стиль: ${[...o.styles].join(", ")}`, o.heritage.size && [...o.heritage].join(", ")].filter(Boolean).join("; ") }));
   }
 
-  // Wikipedia articles geotagged within ~200 m: Russian and English everywhere, Hebrew inside Israel
-  async function wikiNear(pos) {
+  // Wikipedia articles geotagged within ~200 m: Russian, English and the language of the country, which knows ordinary houses best
+  const WIKI_LANG = { cz: "cs", sk: "sk", de: "de", at: "de", ch: "de", pl: "pl", fr: "fr", be: "fr", it: "it", es: "es", pt: "pt", br: "pt", nl: "nl", hu: "hu", ua: "uk",
+    il: "he", ps: "he", ge: "ka", am: "hy", gr: "el", cy: "el", tr: "tr", ro: "ro", bg: "bg", rs: "sr", me: "sr", hr: "hr", si: "sl", lt: "lt", lv: "lv", ee: "et", fi: "fi", se: "sv", dk: "da", no: "no", jp: "ja", cn: "zh", kr: "ko" };
+  async function wikiNear(pos, country) {
     const inIsrael = pos.lat > 29.4 && pos.lat < 33.4 && pos.lon > 34.2 && pos.lon < 35.9;
-    const plan = [["ru", 4], ["en", 3], ...(inIsrael ? [["he", 3]] : [])];
+    const local = WIKI_LANG[country] || (inIsrael ? "he" : "");
+    const plan = [...(local ? [[local, 5]] : []), ["ru", 4], ["en", 3]];
     const one = async ([lang, n]) => {
       const api = `https://${lang}.wikipedia.org/w/api.php?format=json&formatversion=2&origin=*`;
       const g = await (await fetch(`${api}&action=query&list=geosearch&gscoord=${pos.lat}%7C${pos.lon}&gsradius=200&gslimit=${n}`)).json();
@@ -451,8 +461,14 @@ input[type="text"], input[type="password"], select {
       return hits.map(h => ({ lang, title: h.title, dist: Math.round(h.dist), extract: (ex[h.pageid] || "").replace(/\s+/g, " ").trim(),
         url: `https://${lang}.wikipedia.org/wiki/${encodeURIComponent(h.title.replace(/ /g, "_"))}` }));
     };
-    const res = await Promise.all(plan.map(x => one(x).catch(() => [])));
-    return res.flat().sort((a, b) => a.dist - b.dist);
+    const res = (await Promise.all(plan.map(x => one(x).catch(() => [])))).flat().sort((a, b) => a.dist - b.dist);
+    // The intro rarely holds the history, so the nearest articles come with their full text
+    await withTimeout(Promise.all(res.slice(0, 4).map(async (w) => {
+      const j = await (await fetch(`https://${w.lang}.wikipedia.org/w/api.php?format=json&formatversion=2&origin=*&action=query&prop=extracts&explaintext=1&titles=${encodeURIComponent(w.title)}`)).json();
+      const t = (j.query?.pages?.[0]?.extract || "").replace(/\s+/g, " ").trim();
+      if (t.length > w.extract.length) w.extract = t.slice(0, 3500);
+    })), 5000).catch(() => {});
+    return res;
   }
   function haversine(a, b, c, d) {
     const R = 6371000, r = Math.PI / 180, x = (c - a) * r, y = (d - b) * r;
@@ -554,6 +570,9 @@ input[type="text"], input[type="password"], select {
     full: "Очень подробно: 6–8 абзацев, около 450–600 слов." + HISTORY_FIRST + CURIOS,
     tales: "В духе живого гида-рассказчика: 5–6 абзацев, около 350–450 слов, с городскими легендами и курьёзами. Легенды явно помечай как легенды." + HISTORY_FIRST + CURIOS,
   };
+  const searchRule = (prov) => searchOn(prov) ? `
+- Перед рассказом поищи в интернете, до 4 запросов: сначала по точному адресу или названию здания на языке страны, затем его историю, владельцев, жильцов, события и легенды. Предпочитай местную Википедию, каталоги памятников, городские и краеведческие сайты. Бери только сведения об этом самом здании; если о нём ничего нет, ищи об улице и районе. Если источники расходятся, скажи об этом.
+- Не пиши о ходе поиска. Ответ начни сразу со строки с «# ».` : "";
   const styleFor = (prov) => (prov === "claude" && STYLE_CLAUDE[state.style]) || STYLE[state.style];
   function contextBlock(near) {
     const lines = [];
@@ -585,7 +604,7 @@ ${contextBlock(near)}
 - Если уверен в конкретном здании, назови его. Если нет, честно скажи об этом в заголовке («Вероятно…» или «Здание в стиле …») и расскажи о стиле, эпохе, районе и о том, что можно понять по фасаду.
 - Не выдумывай названия, даты, имена архитекторов и истории. Чего не знаешь — не утверждай.
 - Если здание рядовое и сведений о нём мало, назови адрес и известные данные (год, этажность), определи стиль и эпоху по фасаду и расскажи о времени, улице и районе, к которым оно относится.
-- ${styleFor(prov)}
+- ${styleFor(prov)}${searchRule(prov)}
 - Последний абзац начни словами «${ru ? "Обрати внимание:" : "Look closer:"}» и укажи 1–2 детали, которые стоит рассмотреть вживую.
 - Язык ответа: ${ru ? "русский" : "английский (простой, уровня B1–B2)"}.${again ? "\n- Расскажи по-другому: другие факты, другой угол, чем в обычном ответе." : ""}
 
@@ -613,6 +632,7 @@ ${contextBlock(near)}
     let msg = ""; try { const j = await res.json(); msg = j.error?.message || j.error?.type || ""; } catch {}
     const why = msg ? ` Ответ ${PROVIDERS[prov]} (${res.status}): ${msg}` : ` Код ошибки: ${res.status}.`;
     if (res.status === 400 && /credit|balance/i.test(msg)) return "На счёте Anthropic закончились средства. Пополни баланс в консоли Claude или переключись на Gemini." + why;
+    if (res.status === 400 && /web.?search/i.test(msg)) return "Поиск в интернете недоступен для этого ключа или модели. Включи его в консоли Claude (Settings → Capabilities) или сними галочку в настройках." + why;
     if (res.status === 401 || /invalid.*(api key|x-api-key)|API key not valid/i.test(msg)) return `Ключ ${PROVIDERS[prov]} не принят: он удалён, отключён или вставлен не целиком. Создай новый ключ и вставь его в настройках.` + why;
     if (res.status === 403) return `${PROVIDERS[prov]} отказал в доступе: ключ рабочий, но у аккаунта нет прав на этот запрос (оплата, ограничения организации или страны).` + why;
     if (res.status === 429) return prov === "gemini" ? "Дневной или минутный лимит бесплатного Gemini исчерпан. Подожди или переключись на Claude." : "Слишком много запросов. Подожди минуту.";
@@ -628,7 +648,7 @@ ${contextBlock(near)}
     try { const l = await navigator.wakeLock?.request("screen"); return () => l?.release().catch(() => {}); } catch { return () => {}; }
   }
   // One automatic retry on overload; 30 s of silence mid-story ends the request, a slow start only triggers onSlow
-  async function callModel(prov, turns, onText, signal, onSlow) {
+  async function callModel(prov, turns, onText, signal, onSlow, opts = {}) {
     const awake = keepAwake();
     try {
       for (let attempt = 0; ; attempt++) {
@@ -640,7 +660,8 @@ ${contextBlock(near)}
         arm(FIRST_MS);
         const slow = setTimeout(() => { if (!started) onSlow?.(); }, SLOW_MS);
         try {
-          return await callOnce(prov, turns, (t) => { started = true; clearTimeout(slow); arm(IDLE_MS); onText(t); }, ctl.signal);
+          return await callOnce(prov, turns, (t) => { started = true; clearTimeout(slow); arm(IDLE_MS); onText(t); }, ctl.signal,
+            { ...opts, onStatus: (x) => { if (started) arm(90000); else { clearTimeout(slow); opts.onStatus?.(x); } } });
         } catch (e) {
           if (signal?.aborted) throw new DOMException("aborted", "AbortError");
           if (timedOut) throw fail(started ? `${PROVIDERS[prov]} замолчал на полуслове.` : `${PROVIDERS[prov]} не ответил за три минуты.`);
@@ -653,7 +674,7 @@ ${contextBlock(near)}
     } finally { awake.then(release => release()); }
   }
   // turns: [{role:"user"|"assistant", text, image?:b64}]
-  async function callOnce(prov, turns, onText, signal) {
+  async function callOnce(prov, turns, onText, signal, opts = {}) {
     let finish = "";
     let text = "";
     if (prov === "gemini") {
@@ -674,17 +695,50 @@ ${contextBlock(near)}
       }, signal);
     } else {
       const content = (t) => t.image ? [{ type: "image", source: { type: "base64", media_type: "image/jpeg", data: t.image } }, { type: "text", text: t.text }] : t.text;
-      const res = await fetch("https://api.anthropic.com/v1/messages", {
-        method: "POST", signal,
-        headers: { "content-type": "application/json", "x-api-key": cKey.value.trim(), "anthropic-version": "2023-06-01", "anthropic-dangerous-direct-browser-access": "true" },
-        body: JSON.stringify({ model: cModel.value, max_tokens: 4000, stream: true, messages: turns.map(t => ({ role: t.role, content: content(t) })) }),
-      });
-      if (!res.ok) throw fail(await httpError(res, prov), { overloaded: res.status === 503 || res.status === 529 });
-      await readSSE(res, (j) => {
-        if (j.type === "content_block_delta" && j.delta?.type === "text_delta") { text += j.delta.text; onText(text); }
-        if (j.type === "message_delta" && j.delta?.stop_reason) finish = j.delta.stop_reason;
-        if (j.type === "error") throw new Error(j.error?.message || "Ошибка Claude");
-      }, signal);
+      const messages = turns.map(t => ({ role: t.role, content: content(t) }));
+      // With search on, Claude may think aloud between searches: a story starts at its "# " title, an answer after the last search
+      const tidy = () => { if (opts.search !== "story") return text; const i = text.search(/^# /m); return i < 0 ? "" : text.slice(i); };
+      const sources = new Map();
+      for (let round = 0; ; round++) {
+        const res = await fetch("https://api.anthropic.com/v1/messages", {
+          method: "POST", signal,
+          headers: { "content-type": "application/json", "x-api-key": cKey.value.trim(), "anthropic-version": "2023-06-01", "anthropic-dangerous-direct-browser-access": "true" },
+          body: JSON.stringify({ model: cModel.value, max_tokens: opts.search ? 6000 : 4000, stream: true, messages,
+            ...(opts.search ? { tools: [{ type: "web_search_20250305", name: "web_search", max_uses: opts.search === "story" ? 4 : 2 }] } : {}) }),
+        });
+        if (!res.ok) throw fail(await httpError(res, prov), { overloaded: res.status === 503 || res.status === 529 });
+        const blocks = []; const partial = {}; finish = "";
+        await readSSE(res, (j) => {
+          const d = j.delta, bl = blocks[j.index];
+          if (j.type === "content_block_start") {
+            const prev = blocks[j.index - 1]?.type;
+            blocks[j.index] = { ...j.content_block };
+            if (j.content_block.type === "server_tool_use") { partial[j.index] = ""; if (opts.search === "answer") text = ""; opts.onStatus?.("Ищу в интернете…"); }
+            if (j.content_block.type === "web_search_tool_result") opts.onStatus?.("Читаю найденное…");
+            if (j.content_block.type === "text" && prev === "web_search_tool_result" && text && !tidy()) text += "\n\n";
+          }
+          if (j.type === "content_block_delta" && bl) {
+            if (d.type === "text_delta") { bl.text += d.text; text += d.text; const t = tidy(); if (t) onText(t); }
+            if (d.type === "input_json_delta") partial[j.index] += d.partial_json;
+            if (d.type === "thinking_delta") bl.thinking += d.thinking;
+            if (d.type === "signature_delta") bl.signature = (bl.signature || "") + d.signature;
+            if (d.type === "citations_delta") {
+              (bl.citations ||= []).push(d.citation);
+              if (/^https?:/.test(d.citation.url || "")) sources.set(d.citation.url, d.citation.title || d.citation.url);
+            }
+          }
+          if (j.type === "content_block_stop" && bl && partial[j.index] != null) {
+            try { bl.input = JSON.parse(partial[j.index] || "{}"); } catch {}
+            if (bl.input?.query) opts.onStatus?.(`Ищу: ${bl.input.query}`);
+          }
+          if (j.type === "message_delta" && d?.stop_reason) finish = d.stop_reason;
+          if (j.type === "error") throw new Error(j.error?.message || "Ошибка Claude");
+        }, signal);
+        if (finish !== "pause_turn" || round >= 3) break;
+        messages.push({ role: "assistant", content: blocks.filter(Boolean) });
+      }
+      text = tidy() || text;
+      if (sources.size) opts.onSources?.([...sources].slice(0, 12).map(([url, title]) => ({ url, title })));
     }
     if (!text.trim()) throw new Error("Модель вернула пустой ответ. Попробуй ещё раз.");
     if (!["STOP", "end_turn", "stop_sequence"].includes(finish)) throw fail("Рассказ оборвался, не дойдя до конца.");
@@ -739,6 +793,8 @@ ${contextBlock(near)}
           <button type="button" class="btn" id="copyBtn">Копировать текст</button>
         </div>
         <p class="hint" id="shareHint" hidden></p>
+        ${item.sources?.length ? `<details class="wiki"><summary>Источники из интернета · ${item.sources.length}</summary><ul>${item.sources.map(w =>
+          `<li><a href="${esc(w.url)}" target="_blank" rel="noopener">${esc(w.title)}</a></li>`).join("")}</ul></details>` : ""}
         ${item.near?.wiki?.length ? `<details class="wiki"><summary>Рядом в Википедии · ${item.near.wiki.length}</summary><ul>${item.near.wiki.map(w =>
           `<li><a href="${esc(w.url)}" target="_blank" rel="noopener">${esc(w.title)}</a> <span class="tag">${esc(w.lang)} · ${w.dist} м</span></li>`).join("")}</ul></details>` : ""}
         <div class="qa" id="qa">${(item.qa || []).map(x => `<div class="q">${esc(x.q)}</div><div class="a">${paras(x.a)}</div>`).join("")}</div>
@@ -781,6 +837,7 @@ ${contextBlock(near)}
     if (item.text) { item.partial = true; saveToLog(item); }
     show({ error: stopped ? "Остановлено." : (e?.message || "Что-то пошло не так.") });
   }
+  const searchOpts = (item, show) => item.search ? { search: "story", onStatus: (x) => show({ thinking: x, streaming: true }), onSources: (x) => { item.sources = x; } } : {};
   const slowNote = (prov) => `${PROVIDERS[prov]} думает дольше обычного. Можно подождать или остановить.`;
 
   // Finish a cut-off story: whole paragraphs stay, the broken last one is rewritten and the rest follows
@@ -799,11 +856,11 @@ ${contextBlock(near)}
         const image = item.photoId ? (item.photoId === state.photoId && state.b64) || await photos.get(item.photoId) : null;
         const turns = [{ role: "user", text: item.prompt, ...(image ? { image } : {}) }];
         if (base) turns.push({ role: "assistant", text: base }, { role: "user", text:
-          `Рассказ оборвался. Недописанный абзац начинался так: «${old.slice(cut).trim()}». Напиши этот абзац заново целиком и доведи рассказ до конца по исходным правилам. Не повторяй заголовок, строку уверенности и уже готовые абзацы, не пиши вступлений от себя.` });
+          `Рассказ оборвался. Недописанный абзац начинался так: «${old.slice(cut).trim()}». Больше ничего не ищи. Напиши этот абзац заново целиком и доведи рассказ до конца по исходным правилам. Не повторяй заголовок, строку уверенности и уже готовые абзацы, не пиши вступлений от себя.` });
         const join = (t) => base ? base + "\n\n" + t.replace(/^\s*(#[^\n]*(\n+|$))?((Уверенность|Confidence)[^\n]*(\n+|$))?/i, "") : t;
         // Until the new text catches up with the old one, a failure must not lose what was already there
         item.text = join(await callModel(item.prov, turns, (t) => { item.text = join(t); show({ streaming: true }); }, ctl.signal,
-          () => show({ thinking: "Продолжаю…", note: slowNote(item.prov), streaming: true })));
+          () => show({ thinking: "Продолжаю…", note: slowNote(item.prov), streaming: true }), base ? {} : searchOpts(item, show)));
         delete item.partial; delete item.prompt;
         if (item.photoId && item.photoId === state.photoId && item.key) state.variants.set(item.key, item);
         show(); saveToLog(item);
@@ -819,7 +876,7 @@ ${contextBlock(near)}
     if (!state.b64) return;
     if (state.busy) { state.ctl?.abort(); await state.running?.catch(() => {}); }
     const prov = opts.prov || state.prov;
-    const key = `${prov}|${state.style}|${state.lang}|${place.value.trim()}`;
+    const key = `${prov}|${state.style}|${state.lang}|${place.value.trim()}|${searchOn(prov) ? "web" : ""}`;
     const cached = !opts.again && state.variants.get(key);
     if (cached) { state.current = cached; renderStory(cached); saveToLog(cached); return; }
     const item = { text: "", prov, model: prov === "gemini" ? gModel.value.trim() : cModel.value, style: state.style, lang: state.lang,
@@ -839,10 +896,10 @@ ${contextBlock(near)}
         if (ctl.signal.aborted) throw new DOMException("aborted", "AbortError");
         item.near = near;
         show({ thinking: "Рассматриваю фасад…", streaming: true });
-        item.prompt = buildPrompt(near, opts.again, prov); item.key = key;
+        item.prompt = buildPrompt(near, opts.again, prov); item.key = key; item.search = searchOn(prov);
         item.text = await callModel(prov, [{ role: "user", text: item.prompt, image: state.b64 }],
           (t) => { item.text = t; show({ streaming: true }); }, ctl.signal,
-          () => show({ thinking: "Рассматриваю фасад…", note: slowNote(prov), streaming: true }));
+          () => show({ thinking: "Рассматриваю фасад…", note: slowNote(prov), streaming: true }), searchOpts(item, show));
         delete item.prompt;
         if (item.photoId === state.photoId) state.variants.set(key, item);
         show(); saveToLog(item);
@@ -864,10 +921,12 @@ ${contextBlock(near)}
     const ad = document.createElement("div"); ad.className = "a"; ad.innerHTML = '<p class="thinking">Вспоминаю…</p>';
     $("qa").append(qd, ad); input.value = "";
     const ru = state.lang === "ru";
-    const turns = [{ role: "user", text: `Ты городской экскурсовод. По фото и месту ты рассказал пользователю об объекте. Контекст места:\n${item.pos ? `Координаты ${item.pos.lat}, ${item.pos.lon}.` : ""} ${item.near?.address || ""}\n\nТвой рассказ:\n${item.text}\n\nДальше отвечай на вопросы пользователя об этом месте: коротко, 1–2 абзаца, ${ru ? "по-русски" : "in English"}, без markdown-заголовков. Если не знаешь точно, так и скажи.\n\nПервый вопрос: ${item.qa[0].q}` }];
+    const turns = [{ role: "user", text: `Ты городской экскурсовод. По фото и месту ты рассказал пользователю об объекте. Контекст места:\n${item.pos ? `Координаты ${item.pos.lat}, ${item.pos.lon}.` : ""} ${item.near?.address || ""}\n\nТвой рассказ:\n${item.text}\n\nДальше отвечай на вопросы пользователя об этом месте: коротко, 1–2 абзаца, ${ru ? "по-русски" : "in English"}, без markdown-заголовков. ${searchOn(prov) ? "Если не уверен, проверь поиском (до 2 запросов, лучше на языке страны); о ходе поиска не пиши. " : ""}Если не знаешь точно, так и скажи.\n\nПервый вопрос: ${item.qa[0].q}` }];
     item.qa.slice(1).forEach((x, i) => { turns.push({ role: "assistant", text: item.qa[i].a || "—" }); turns.push({ role: "user", text: x.q }); });
     try {
-      qa.a = await callModel(prov, turns, (t) => { qa.a = t; ad.innerHTML = paras(t); }, undefined);
+      qa.a = await callModel(prov, turns, (t) => { qa.a = t; ad.innerHTML = paras(t); }, undefined, undefined, searchOn(prov) ? { search: "answer",
+        onStatus: (x) => { ad.innerHTML = `<p class="thinking">${esc(x)}</p>`; },
+        onSources: (x) => { const m = new Map([...(item.sources || []), ...x].map(y => [y.url, y])); item.sources = [...m.values()]; } } : {});
       ad.innerHTML = paras(qa.a); saveToLog(item);
     } catch (e) {
       ad.innerHTML = paras(qa.a) + `<p class="err">${esc(e?.message || "Не получилось ответить.")}</p>`;
@@ -893,7 +952,7 @@ ${contextBlock(near)}
     if (!item.text) return;
     let log = getLog().filter(x => x.date !== item.date);
     const { near, _share, ...rest } = item;
-    log.unshift({ ...rest, near: near ? { ...near, buildings: (near.buildings || []).slice(0, 8).map(({ pts, ...b }) => b) } : null });
+    log.unshift({ ...rest, near: near ? { ...near, wiki: (near.wiki || []).map(w => ({ ...w, extract: (w.extract || "").slice(0, 700) })), buildings: (near.buildings || []).slice(0, 8).map(({ pts, ...b }) => b) } : null });
     log.slice(60).forEach(x => photos.del(x.photoId || x.date));
     log = log.slice(0, 60);
     while (log.length && !store.set("kg.log", log)) log.pop();
@@ -951,7 +1010,7 @@ ${contextBlock(near)}
     const item = { ...x, photoId: pid, qa: x.qa || [], image: !!b64 };
     if (b64) {
       state.b64 = b64; state.photoId = pid; state.thumb = x.thumb; state.pos = x.pos || null; state.near = x.near || null; state.heading = x.heading ?? null;
-      state.variants = new Map([[`${x.prov}|${x.style || state.style}|${x.lang || state.lang}|${x.place || ""}`, item]]);
+      state.variants = new Map([[`${x.prov}|${x.style || state.style}|${x.lang || state.lang}|${x.place || ""}|${x.search ? "web" : ""}`, item]]);
       $("preview").src = "data:image/jpeg;base64," + b64; $("preview").hidden = false;
       $("finderEmpty").hidden = true; $("finder").classList.add("has-img");
     }
@@ -1178,7 +1237,7 @@ ${list.map(o => `${o.id}. ${o.name} [${o.kind}] ${o.dist} м${o.info ? "; " + o.
     const prompt = `Ты опытный городской экскурсовод. Пользователь собирается пойти к месту: «${t.name}» (${t.kind || "объект"}), координаты ${t.lat.toFixed(5)}, ${t.lon.toFixed(5)}, в ${t.dist} м от него.
 ${t.info ? "Данные с карты: " + t.info + "\n" : ""}${t.wiki ? "Википедия: " + t.wiki + "\n" : ""}
 Расскажи о нём как гид. Не выдумывай названия, даты и имена; чего не знаешь — не утверждай.
-- ${styleFor(prov)}
+- ${styleFor(prov)}${searchRule(prov)}
 - Последний абзац начни словами «${ru ? "Обрати внимание:" : "Look closer:"}» и подскажи, что рассмотреть на месте.
 - Язык ответа: ${ru ? "русский" : "английский (простой, уровня B1–B2)"}.
 
@@ -1192,9 +1251,9 @@ ${t.info ? "Данные с карты: " + t.info + "\n" : ""}${t.wiki ? "Ви�
     state.running = (async () => {
       try {
         show({ thinking: "Вспоминаю историю места…", streaming: true });
-        item.prompt = prompt;
+        item.prompt = prompt; item.search = searchOn(prov);
         item.text = await callModel(prov, [{ role: "user", text: prompt }], (x) => { item.text = x; show({ streaming: true }); }, ctl.signal,
-          () => show({ thinking: "Вспоминаю историю места…", note: slowNote(prov), streaming: true }));
+          () => show({ thinking: "Вспоминаю историю места…", note: slowNote(prov), streaming: true }), searchOpts(item, show));
         delete item.prompt;
         show(); saveToLog(item);
       } catch (e) {
@@ -1206,7 +1265,7 @@ ${t.info ? "Данные с карты: " + t.info + "\n" : ""}${t.wiki ? "Ви�
 
   // ---------- Updates ----------
   // GitHub Pages lets phones cache the page for ~10 minutes; check for a newer build and offer a one-tap reload
-  const VERSION = 15;
+  const VERSION = 16;
   async function checkUpdate() {
     try {
       const html = await (await fetch("index.html?t=" + Date.now(), { cache: "no-store" })).text();
